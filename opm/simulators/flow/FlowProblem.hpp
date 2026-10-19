@@ -2819,6 +2819,11 @@ protected:
                 continue;
             }
 
+            // Nothing crosses a face with zero transmissibility, so it cannot leak.
+            if ((face.transmissibility == 0.0) && (face.thermalTransmissibility == 0.0)) {
+                continue;
+            }
+
             ++total;
             const auto area =
                 this->fluxBoundaryFaceAreaAt_(static_cast<unsigned>(face.interiorActiveCell),
@@ -2908,6 +2913,18 @@ protected:
         };
 
         this->fluxBoundary_->applyTransmissibilityOverrides(transmissibilities_, ordinal);
+        if constexpr (energyModuleType == EnergyModules::FullyImplicitThermal ||
+                      energyModuleType == EnergyModules::SequentialImplicitThermal) {
+            const auto filled = this->fluxBoundary_->fillMissingThermalTransmissibilities(transmissibilities_, ordinal);
+            const auto filledTotal = this->simulator().vanguard().grid().comm().sum(filled);
+            if (filledTotal > 0) {
+                OpmLog::info(fmt::format("USEFLUX: the FLUX file has no thermal transmissibility (FLXTHTR) "
+                                         "for {} boundary face(s); conducting across them through both "
+                                         "half-cells of the boundary cell, the exterior one taken equal "
+                                         "to the interior one.", filledTotal));
+            }
+        }
+        this->fluxBoundary_->applyThermalTransmissibilityOverrides(transmissibilities_, ordinal);
     }
 
     // this method applies the runtime constraints specified via the deck and/or command

@@ -62,6 +62,10 @@ public:
         //!   it, in which case no threshold can be applied.
         int exteriorEquilRegion = -1;
 
+        //! \brief Parent's thermal transmissibility across the face, both
+        //!        half-cells in series; zero if not recorded.
+        double thermalTransmissibility = 0.0;
+
         bool operator==(const Face& other) const = default;
     };
 
@@ -149,6 +153,63 @@ public:
             ++appliedCount;
         }
 
+        return appliedCount;
+    }
+
+    //! \brief Give a thermal transmissibility to every face the file has none
+    //!        for: FLUX files from make_flux, or from a parent without energy.
+    //!        The exterior half-cell is taken as the mirror image of this run's
+    //!        boundary cell, so in series with it the face gets half the cell's
+    //!        own boundary half-cell value. Without this, conduction would run
+    //!        over the interior half-cell alone, twice the parent's for equal
+    //!        cells. NNC faces have no boundary half-cell here and are left as
+    //!        they are. Returns the number of faces filled.
+    template <class TransmissibilityLike, class BoundaryFaceOrdinal>
+    std::size_t fillMissingThermalTransmissibilities(const TransmissibilityLike& transmissibility,
+                                                     BoundaryFaceOrdinal&& boundaryFaceOrdinal)
+    {
+        std::size_t filledCount = 0;
+        for (auto& face : this->faces_) {
+            if (face.isNnc || face.direction == FaceDir::Unknown || face.interiorActiveCell < 0
+                || (face.thermalTransmissibility > 0.0)) {
+                continue;
+            }
+            const auto ordinal = boundaryFaceOrdinal(face.interiorActiveCell, face.direction);
+            if (ordinal < 0) {
+                continue;
+            }
+            const double own = transmissibility.thermalHalfTransBoundary(
+                static_cast<unsigned>(face.interiorActiveCell), static_cast<unsigned>(ordinal));
+            if (own > 0.0) {
+                face.thermalTransmissibility = 0.5 * own;
+                ++filledCount;
+            }
+        }
+        return filledCount;
+    }
+
+    //! \brief Replace the boundary thermal half transmissibility of every
+    //!        recorded face with the parent's, both half-cells in series: the
+    //!        temperature imposed at the face is the exterior cell's.
+    template <class TransmissibilityLike, class BoundaryFaceOrdinal>
+    std::size_t applyThermalTransmissibilityOverrides(TransmissibilityLike& transmissibility,
+                                                      BoundaryFaceOrdinal&& boundaryFaceOrdinal) const
+    {
+        std::size_t appliedCount = 0;
+        for (const auto& face : this->faces_) {
+            if (face.isNnc || face.direction == FaceDir::Unknown || face.interiorActiveCell < 0
+                || !(face.thermalTransmissibility > 0.0)) {
+                continue;
+            }
+            const auto ordinal = boundaryFaceOrdinal(face.interiorActiveCell, face.direction);
+            if (ordinal < 0) {
+                continue;
+            }
+            transmissibility.setThermalHalfTransBoundary(static_cast<unsigned>(face.interiorActiveCell),
+                                                         static_cast<unsigned>(ordinal),
+                                                         face.thermalTransmissibility);
+            ++appliedCount;
+        }
         return appliedCount;
     }
 
