@@ -23,11 +23,15 @@
 #include <opm/input/eclipse/EclipseState/Grid/FaceDir.hpp>
 #include <opm/io/eclipse/FluxFile.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Opm {
@@ -156,49 +160,119 @@ public:
         return appliedCount;
     }
 
-    //! \brief Give a thermal transmissibility to every face the file has none
-    //!        for: FLUX files from make_flux, or from a parent without energy.
-    //!        The exterior half-cell is taken as the mirror image of this run's
-    //!        boundary cell, so in series with it the face gets half the cell's
-    //!        own boundary half-cell value. Without this, conduction would run
-    //!        over the interior half-cell alone, twice the parent's for equal
-    //!        cells. NNC faces have no boundary half-cell here and are left as
-    //!        they are. Returns the number of faces filled.
+    //! \brief The side of the interior cell a face lies on: its direction, or
+    //!        for a non-neighbour connection the direction towards the exterior
+    //!        cell in the parent grid. Lateral before vertical, since an NNC
+    //!        that changes column and layer is across a fault; Unknown if the
+    //!        two cells are the same.
+    FaceDir::DirEnum side(const Face& face) const
+    {
+        if (!face.isNnc) {
+            return face.direction;
+        }
+        const int nx = this->data_.header.parentNx;
+        const int ny = this->data_.header.parentNy;
+        if ((nx <= 0) || (ny <= 0) || (face.interiorGlobalCell < 0) || (face.exteriorGlobalCell < 0)) {
+            return FaceDir::Unknown;
+        }
+        const auto ijk = [nx, ny](const int cell)
+        { return std::array<int, 3>{cell % nx, (cell / nx) % ny, cell / (nx * ny)}; };
+        const auto in = ijk(face.interiorGlobalCell);
+        const auto ex = ijk(face.exteriorGlobalCell);
+        const int di = ex[0] - in[0];
+        const int dj = ex[1] - in[1];
+        const int dk = ex[2] - in[2];
+        if ((di != 0) && (std::abs(di) >= std::abs(dj))) {
+            return (di > 0) ? FaceDir::XPlus : FaceDir::XMinus;
+        }
+        if (dj != 0) {
+            return (dj > 0) ? FaceDir::YPlus : FaceDir::YMinus;
+        }
+        if (dk != 0) {
+            return (dk > 0) ? FaceDir::ZPlus : FaceDir::ZMinus;
+        }
+        return FaceDir::Unknown;
+    }
+
+    //! \brief Give a thermal transmissibility to every face when the file has
+    //!        none (FLXTHTR): FLUX files from a DUMPFLUX parent without
+    //!        energy, from make_flux --no-parent-grid, or older ones. The
+    //!        writer records the array whenever any face
+    //!        has one, so a file holding it means its zeros, for a face whose
+    //!        cells do not touch, say across a fault with throw.
+    //!
+    //! \details Each side of a boundary cell has one face in this run's grid,
+    //!   and the faces the file records on that side, ordinary ones and
+    //!   non-neighbour connections alike, share it in proportion to their flow
+    //!   transmissibilities (equally if those are all zero): across a fault
+    //!   thrown a full layer the connection to the cell the side actually
+    //!   touches takes it all, and the Cartesian neighbour it does not touch
+    //!   none. The exterior half-cell is taken as the mirror image of the
+    //!   boundary cell, so in series with it a side gets half the cell's own
+    //!   boundary half-cell value. Without this, conduction would run over the
+    //!   interior half-cell alone, twice the parent's for equal cells, and not
+    //!   at all across non-neighbour connections. Returns the number of faces
+    //!   filled.
     template <class TransmissibilityLike, class BoundaryFaceOrdinal>
     std::size_t fillMissingThermalTransmissibilities(const TransmissibilityLike& transmissibility,
                                                      BoundaryFaceOrdinal&& boundaryFaceOrdinal)
     {
+        // Every rank holds the whole list, so all reach the same verdict.
+        if (std::any_of(this->faces_.begin(), this->faces_.end(),
+                        [](const Face& face) { return face.thermalTransmissibility > 0.0; })) {
+            return 0;
+        }
+
+        // Flow transmissibility and number of faces on each side of each cell.
+        std::map<std::pair<int, FaceDir::DirEnum>, std::pair<double, int>> sides;
+        for (const auto& face : this->faces_) {
+            const auto dir = this->side(face);
+            if ((face.interiorActiveCell >= 0) && (dir != FaceDir::Unknown)) {
+                auto& total = sides[{face.interiorActiveCell, dir}];
+                total.first += std::max(face.transmissibility, 0.0);
+                ++total.second;
+            }
+        }
+
         std::size_t filledCount = 0;
         for (auto& face : this->faces_) {
-            if (face.isNnc || face.direction == FaceDir::Unknown || face.interiorActiveCell < 0
-                || (face.thermalTransmissibility > 0.0)) {
+            const auto dir = this->side(face);
+            if ((face.interiorActiveCell < 0) || (dir == FaceDir::Unknown)) {
                 continue;
             }
-            const auto ordinal = boundaryFaceOrdinal(face.interiorActiveCell, face.direction);
+            const auto ordinal = boundaryFaceOrdinal(face.interiorActiveCell, dir);
             if (ordinal < 0) {
                 continue;
             }
             const double own = transmissibility.thermalHalfTransBoundary(
                 static_cast<unsigned>(face.interiorActiveCell), static_cast<unsigned>(ordinal));
-            if (own > 0.0) {
-                face.thermalTransmissibility = 0.5 * own;
-                ++filledCount;
-            }
+            const auto& total = sides.at({face.interiorActiveCell, dir});
+            const double share = (total.first > 0.0)
+                ? std::max(face.transmissibility, 0.0) / total.first
+                : 1.0 / total.second;
+            face.thermalTransmissibility = 0.5 * own * share;
+            filledCount += (face.thermalTransmissibility > 0.0);
         }
         return filledCount;
     }
 
     //! \brief Replace the boundary thermal half transmissibility of every
     //!        recorded face with the parent's, both half-cells in series: the
-    //!        temperature imposed at the face is the exterior cell's.
+    //!        temperature imposed at the face is the exterior cell's. Where the
+    //!        file records the array, a zero is the parent's too, for cells that
+    //!        do not touch, and is imposed like any other value.
     template <class TransmissibilityLike, class BoundaryFaceOrdinal>
     std::size_t applyThermalTransmissibilityOverrides(TransmissibilityLike& transmissibility,
                                                       BoundaryFaceOrdinal&& boundaryFaceOrdinal) const
     {
+        if (std::none_of(this->faces_.begin(), this->faces_.end(),
+                         [](const Face& face) { return face.thermalTransmissibility > 0.0; })) {
+            return 0;
+        }
+
         std::size_t appliedCount = 0;
         for (const auto& face : this->faces_) {
-            if (face.isNnc || face.direction == FaceDir::Unknown || face.interiorActiveCell < 0
-                || !(face.thermalTransmissibility > 0.0)) {
+            if (face.isNnc || face.direction == FaceDir::Unknown || face.interiorActiveCell < 0) {
                 continue;
             }
             const auto ordinal = boundaryFaceOrdinal(face.interiorActiveCell, face.direction);

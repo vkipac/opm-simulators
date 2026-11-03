@@ -19,6 +19,13 @@
 
 #include "config.h"
 
+#include <dune/common/parallel/mpihelper.hh>
+#include <dune/grid/common/mcmgmapper.hh>
+
+#include <opm/grid/CpGrid.hpp>
+#include <opm/grid/cpgrid/CartesianIndexMapper.hpp>
+#include <opm/grid/cpgrid/GridHelpers.hpp>
+
 #include <opm/common/OpmLog/OpmLog.hpp>
 #include <opm/input/eclipse/Deck/Deck.hpp>
 #include <opm/input/eclipse/EclipseState/EclipseState.hpp>
@@ -46,6 +53,7 @@
 #include <opm/simulators/flow/flux/FluxRegions.hpp>
 #include <opm/simulators/flow/flux/FluxSummaryKeys.hpp>
 #include <opm/simulators/flow/flux/ParentSummary.hpp>
+#include <opm/simulators/flow/Transmissibility.hpp>
 #include <opm/simulators/utils/readDeck.hpp>
 
 #include <algorithm>
@@ -57,6 +65,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -80,6 +89,7 @@ struct Options {
     std::string mode = "pressure";
     std::string sampling = "averaged";
     std::string summary;
+    bool noParentGrid = false;
     std::string parsingStrictness = "normal";
     std::vector<std::string> summaryDefines;
     double summaryMinInterval = 0.0;    //!< Days; zero keeps every summary step.
@@ -168,6 +178,14 @@ void printUsage()
         << "                                       --smry-define=WBHP:P1,WBHP:P2 and\n"
         << "                                       --smry-define=WBHP:P1,50.0 are valid.\n"
         << "                                       Repeatable.\n"
+        << "  --no-parent-grid                     Do not rebuild the parent's grid from\n"
+        << "                                       its deck. Faster for a large grid, but\n"
+        << "                                       the file then has no thermal\n"
+        << "                                       transmissibilities (FLXTHTR), which a\n"
+        << "                                       thermal reduced run has to estimate,\n"
+        << "                                       and lacks the non-neighbour\n"
+        << "                                       connections sealed to flow, which the\n"
+        << "                                       parent's EGRID does not list.\n"
         << "  --no-summary                         Ignore SMSPEC/FSMSPEC summary data\n"
         << "  --summary-min-interval=<days>        Thin the embedded summary to samples at\n"
         << "                                       least this far apart, plus every report\n"
@@ -218,6 +236,9 @@ Options parseOptions(int argc, char** argv)
         }
         else if (startsWith(arg, "--parent=")) {
             opt.parent = valueAfterEquals(arg);
+        }
+        else if (arg == "--no-parent-grid") {
+            opt.noParentGrid = true;
         }
         else if (startsWith(arg, "--mapping=")) {
             opt.mapping = valueAfterEquals(arg);
@@ -1162,10 +1183,11 @@ NncKey normalizedNncPair(const int c1, const int c2)
 
 //! The parent's non-neighbour connections, in the order it wrote them.
 //!
-//! Read from its EGRID, which lists every one of them: the deck's NNC
-//! keyword, PINCH, and above all the connections the grid works out for
-//! itself across faults with throw, which no input keyword describes. The
-//! restart file's FLOOILN and friends are indexed by this same list, and
+//! Read from its EGRID, which lists every one with a transmissibility: the
+//! deck's NNC keyword, PINCH, and above all the connections the grid works
+//! out for itself across faults with throw, which no input keyword
+//! describes. It leaves out those sealed to flow, which ParentGrid finds.
+//! The restart file's FLOOILN and friends are indexed by this same list, and
 //! TRANNNC in the INIT file holds their transmissibilities in it too.
 struct ParentNnc {
     std::vector<std::array<int, 2>> pairs;
@@ -1209,13 +1231,194 @@ ParentNnc loadParentNnc(const std::optional<fs::path>& gridPath,
     return nnc;
 }
 
+//! \brief The parent's grid, built from its deck as flow builds it, for what
+//!        its output files do not hold.
+//!
+//! \details A thermal reduced run conducts heat across its boundary through the
+//!   parent's thermal transmissibility, both half-cells in series, which only
+//!   the grid's geometry gives: across a fault with throw a boundary cell
+//!   touches cells other than its Cartesian neighbour, over part of its face.
+//!   That transmissibility ignores the multipliers, so the connections a fault
+//!   seals to flow conduct heat all the same, and the EGRID, which lists only
+//!   the connections with a transmissibility, leaves them out. The grid has
+//!   them all.
+//!
+//!   Built with the same code as the simulator's, from an EclipseState of its
+//!   own, since processing the grid alters it.
+class ParentGrid
+{
+public:
+    using Grid = Dune::CpGrid;
+    using GridView = Grid::LeafGridView;
+    using ElementMapper = Dune::MultipleCodimMultipleGeomTypeMapper<GridView>;
+    using CartesianIndexMapper = Dune::CartesianIndexMapper<Grid>;
+    using Transmissibility = Opm::Transmissibility<Grid, GridView, ElementMapper, CartesianIndexMapper, double>;
+
+    explicit ParentGrid(const Opm::Deck& deck)
+        : state_(deck)
+    {
+        this->grid_.processEclipseFormat(&this->state_.getInputGrid(), &this->state_,
+                                         /*periodic_extension=*/false,
+                                         /*turn_normals=*/false,
+                                         /*clip_z=*/false);
+
+        // Field properties over the cells the grid kept, MINPV having
+        // removed some, as the simulator has them (GenericCpGridVanguard).
+        auto actnum = Opm::UgGridHelpers::createACTNUM(this->grid_);
+        const auto& currentActnum = this->state_.globalFieldProps().actnumRaw();
+        for (std::size_t index = 0; index < actnum.size(); ++index) {
+            actnum[index] = actnum[index] && currentActnum[index];
+        }
+        std::vector<int> activeIndices;
+        activeIndices.reserve(this->grid_.globalCell().size());
+        for (const auto globalIndex : this->grid_.globalCell()) {
+            if (actnum[globalIndex] != 0) {
+                activeIndices.push_back(globalIndex);
+            }
+        }
+        this->state_.reset_actnum(actnum);
+        this->state_.set_active_indices(activeIndices);
+
+        for (std::size_t cell = 0; cell < this->grid_.globalCell().size(); ++cell) {
+            this->compressed_.emplace(this->grid_.globalCell()[cell], static_cast<int>(cell));
+        }
+
+        this->cartMapper_ = std::make_unique<CartesianIndexMapper>(this->grid_);
+        // The corner-point cell centres, as a serial run takes them.
+        const auto centroids = [this](const int cell)
+        {
+            return this->state_.getInputGrid()
+                .getCellCenter(this->cartMapper_->cartesianIndex(cell));
+        };
+        this->trans_ = std::make_unique<Transmissibility>(this->state_, this->grid_.leafGridView(),
+                                                          *this->cartMapper_, this->grid_, centroids,
+                                                          /*enableEnergy=*/true,
+                                                          /*enableDiffusivity=*/false,
+                                                          /*enableDispersivity=*/false);
+        this->trans_->update(/*global=*/true);
+    }
+
+    //! \brief The pairs of cells the grid joins that are not neighbours along
+    //!        an axis, as a DUMPFLUX run lists them: the deck's NNCs, the
+    //!        pinch-outs, and the connections the grid makes for itself.
+    std::vector<std::array<int, 2>> nncPairs() const
+    {
+        std::vector<std::array<int, 2>> pairs;
+        if (this->state_.hasInputNNC()) {
+            for (const auto& nnc : this->state_.getInputNNC().input()) {
+                pairs.push_back({static_cast<int>(nnc.cell1), static_cast<int>(nnc.cell2)});
+            }
+        }
+        if (this->state_.hasPinchNNC()) {
+            for (const auto& nnc : this->state_.getPinchNNC()) {
+                pairs.push_back({static_cast<int>(nnc.cell1), static_cast<int>(nnc.cell2)});
+            }
+        }
+
+        // As EclWriter::appendGridNncPairs_(): vertical neighbours with
+        // nothing but inactive cells between them are joined directly, and
+        // with axis neighbours left to the Cartesian faces.
+        const auto& dims = this->cartMapper_->cartesianDimensions();
+        const auto ijkOf = [&dims](int cell)
+        {
+            const int i = cell % dims[0];
+            cell /= dims[0];
+            return std::array<int, 3>{i, cell % dims[1], cell / dims[1]};
+        };
+        const auto directlyConnected = [&](const int c1, const int c2)
+        {
+            const auto a = ijkOf(c1);
+            const auto b = ijkOf(c2);
+            const int di = std::abs(a[0] - b[0]);
+            const int dj = std::abs(a[1] - b[1]);
+            const int dk = std::abs(a[2] - b[2]);
+            if (di + dj + dk == 1) {
+                return true;
+            }
+            if ((di == 0) && (dj == 0)) {
+                const auto step = dims[0] * dims[1];
+                for (int c = std::min(c1, c2) + step; c < std::max(c1, c2); c += step) {
+                    if (this->compressed_.count(c) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
+
+        const auto gridView = this->grid_.leafGridView();
+        const ElementMapper elemMapper(gridView, Dune::mcmgElementLayout());
+        std::set<std::pair<int, int>> seen;
+        for (const auto& elem : elements(gridView)) {
+            const int c1 = this->cartMapper_->cartesianIndex(elemMapper.index(elem));
+            for (const auto& is : intersections(gridView, elem)) {
+                if (!is.neighbor()) {
+                    continue;
+                }
+                const int c2 = this->cartMapper_->cartesianIndex(elemMapper.index(is.outside()));
+                if ((c2 <= c1) || directlyConnected(c1, c2)) {
+                    continue;
+                }
+                if (seen.emplace(c1, c2).second) {
+                    pairs.push_back({c1, c2});
+                }
+            }
+        }
+        return pairs;
+    }
+
+    //! \brief The flow transmissibility between two cells, in SI; zero if the
+    //!        grid does not join them.
+    double transmissibility(const int cell1, const int cell2) const
+    {
+        const auto [c1, c2] = this->compressedPair(cell1, cell2);
+        if ((c1 < 0) || (c2 < 0)) {
+            return 0.0;
+        }
+        return this->trans_->transmissibilityOrZero(c1, c2);
+    }
+
+    //! \brief The thermal transmissibility between two cells, both half-cells
+    //!        in series, in SI, as a DUMPFLUX run records it; zero if the grid
+    //!        does not join them.
+    double thermalTransmissibility(const int cell1, const int cell2) const
+    {
+        const auto [c1, c2] = this->compressedPair(cell1, cell2);
+        if ((c1 < 0) || (c2 < 0)) {
+            return 0.0;
+        }
+        const double h1 = this->trans_->thermalHalfTransOrZero(c1, c2);
+        const double h2 = this->trans_->thermalHalfTransOrZero(c2, c1);
+        return ((h1 > 0.0) && (h2 > 0.0)) ? h1*h2 / (h1 + h2) : 0.0;
+    }
+
+private:
+    std::pair<int, int> compressedPair(const int cell1, const int cell2) const
+    {
+        const auto find = [this](const int cell)
+        {
+            const auto it = this->compressed_.find(cell);
+            return (it == this->compressed_.end()) ? -1 : it->second;
+        };
+        return {find(cell1), find(cell2)};
+    }
+
+    Opm::EclipseState state_;
+    Grid grid_;
+    std::unique_ptr<CartesianIndexMapper> cartMapper_;
+    std::unique_ptr<Transmissibility> trans_;
+    std::unordered_map<int, int> compressed_;   //!< Global Cartesian index to grid cell.
+};
+
 double transmissibilityForFace(const Opm::FluxRegions::BoundaryFace& face,
                                const CellLookup& cells,
                                const Opm::UnitSystem& unitSystem,
                                const std::vector<double>& tranx,
                                const std::vector<double>& trany,
                                const std::vector<double>& tranz,
-                               const ParentNnc& nnc)
+                               const ParentNnc& nnc,
+                               const ParentGrid* grid)
 {
     if (face.isNnc) {
         // Its direction is only the rough bearing of the far cell, and the
@@ -1225,6 +1428,11 @@ double transmissibilityForFace(const Opm::FluxRegions::BoundaryFace& face,
         if ((it == nnc.index.end())
             || (static_cast<std::size_t>(it->second) >= nnc.trans.size()))
         {
+            // A connection the grid makes but the parent's files do not
+            // list, sealed to flow as a rule.
+            if (grid != nullptr) {
+                return grid->transmissibility(face.interiorGlobalCell, face.exteriorGlobalCell);
+            }
             throw std::invalid_argument("NNC boundary face has no TRANNNC entry in the parent INIT file");
         }
 
@@ -2245,7 +2453,15 @@ void fillFluxStepData(Opm::FluxDumper::ReportStepData& step,
                 const auto key = normalizedNncPair(face.interiorGlobalCell, face.exteriorGlobalCell);
                 const auto indexIt = nncPairToIndex.find(key);
                 if (indexIt == nncPairToIndex.end()) {
-                    throw std::invalid_argument("NNC boundary face not found in parent NNC list");
+                    // The parent lists every connection with a transmissibility,
+                    // so one it leaves out carries nothing; without the list at
+                    // all, nothing can be said.
+                    if (nncPairToIndex.empty()) {
+                        throw std::invalid_argument("NNC boundary face, but the parent wrote no NNC list "
+                                                    "(EGRID) to find its flows by");
+                    }
+                    step.massRates.push_back(0.0);
+                    continue;
                 }
 
                 const auto& values = loadArray(nncFlowsArrayName(phase));
@@ -2525,7 +2741,18 @@ int run(const Options& opt)
     // tool builds the same region as an in-simulator DUMPFLUX run would.
     const auto actnum = parentActnum(parentInput.gridPath, state, dims);
     const auto parentNnc = loadParentNnc(parentInput.gridPath, parentInput.initPath);
-    const auto regions = Opm::FluxRegions::extract(dims, regionValues, actnum, parentNnc.pairs);
+
+    // The parent's grid, for the thermal transmissibilities and the
+    // connections sealed to flow; let go of once the faces are described.
+    std::unique_ptr<ParentGrid> parentGrid;
+    auto nncPairs = parentNnc.pairs;
+    if (!opt.noParentGrid) {
+        std::cout << "Rebuilding the parent's grid for its thermal transmissibilities.\n";
+        parentGrid = std::make_unique<ParentGrid>(deck);
+        const auto gridPairs = parentGrid->nncPairs();
+        nncPairs.insert(nncPairs.end(), gridPairs.begin(), gridPairs.end());
+    }
+    const auto regions = Opm::FluxRegions::extract(dims, regionValues, actnum, nncPairs);
     if (regions.empty()) {
         throw std::invalid_argument("the region definition selected no cells");
     }
@@ -2686,7 +2913,7 @@ int run(const Options& opt)
         for (const auto& face : region.boundaryFaces) {
             boundaryTransmissibilities.push_back(transmissibilityForFace(face, cells, unitSystem,
                                                                          tranx, trany, tranz,
-                                                                         parentNnc));
+                                                                         parentNnc, parentGrid.get()));
         }
 
         auto& dumper = dumpers.emplace_back(parentInput.rootPath.filename().string(),
@@ -2753,11 +2980,24 @@ int run(const Options& opt)
         dumper.setBoundaryExteriorDepths(exteriorDepths);
         dumper.setBoundaryExteriorEquilRegions(exteriorEquilRegions);
 
+        // The thermal transmissibility across each face, whether or not the
+        // parent was thermal: a thermal reduced run needs it either way.
+        if (parentGrid) {
+            std::vector<double> thermalTransmissibilities;
+            thermalTransmissibilities.reserve(region.boundaryFaces.size());
+            for (const auto& face : region.boundaryFaces) {
+                thermalTransmissibilities.push_back(
+                    parentGrid->thermalTransmissibility(face.interiorGlobalCell, face.exteriorGlobalCell));
+            }
+            dumper.setBoundaryThermalTransmissibilities(thermalTransmissibilities);
+        }
+
         dumper.setThresholdPressure(thresholdPressure);
         dumper.setParentWells(parentWells);
 
         outputPaths.push_back(outputPathForRegion(opt.output, region.regionId, multipleRegions));
     }
+    parentGrid.reset();
 
     std::optional<SummaryPayload> summaryPayload;
     std::size_t restartStepStartIndex = 0;
@@ -3007,6 +3247,9 @@ int run(const Options& opt)
 
 int main(int argc, char** argv)
 {
+    // The parent's grid is a CpGrid, which wants MPI up, if only for one rank.
+    Dune::MPIHelper::instance(argc, argv);
+
     try {
         const auto opt = parseOptions(argc, argv);
         if (opt.help) {

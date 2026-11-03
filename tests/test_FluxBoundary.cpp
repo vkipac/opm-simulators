@@ -341,6 +341,113 @@ BOOST_AUTO_TEST_CASE(AppliesTransmissibilityOverridesWithFiltering)
     BOOST_CHECK_EQUAL(std::get<2>(transmissibility.calls[2]), 0.0);
 }
 
+namespace {
+
+struct DummyThermalTransmissibility {
+    double thermalHalfTransBoundary(const unsigned elemIdx, const unsigned) const
+    {
+        return 4.0 + elemIdx;
+    }
+};
+
+// A 3x1x4 sector cut from a 6x1x4 parent along a fault thrown one full layer:
+// sector cell (3,1,k) touches parent cell (4,1,k-1), and not its Cartesian
+// neighbour (4,1,k), which the file still records with no transmissibility.
+Opm::EclIO::FluxFile::Data thrownFaultData()
+{
+    Opm::EclIO::FluxFile::Data data;
+    data.header.parentNx = 6;
+    data.header.parentNy = 1;
+    for (int k = 0; k < 4; ++k) {
+        for (int i = 0; i < 3; ++i) {
+            data.localToGlobal.push_back(6*k + i);
+        }
+    }
+    const auto xplus = static_cast<int>(Opm::FaceDir::XPlus);
+    const auto nnc = static_cast<int>(Opm::FaceDir::Unknown);
+    data.boundaryFaces = {
+        {2, xplus, 3, 0.0},
+        {5, xplus, 9, 0.0},
+        {5, nnc, 3, 2.0},
+        {8, xplus, 15, 0.0},
+        {8, nnc, 9, 2.0},
+        {11, xplus, 21, 0.0},
+        {11, nnc, 15, 2.0},
+    };
+    return data;
+}
+
+std::vector<int> identityActive(const std::size_t size)
+{
+    std::vector<int> active(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        active[i] = static_cast<int>(i);
+    }
+    return active;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(FillsThermalTransmissibilityPerSideOfTheBoundaryCell)
+{
+    const auto data = thrownFaultData();
+    auto boundary = Opm::FluxBoundary::fromData(data, identityActive(data.localToGlobal.size()));
+
+    const auto ordinal = [](const int, const Opm::FaceDir::DirEnum dir)
+    { return (dir == Opm::FaceDir::XPlus) ? 0 : -1; };
+
+    // The connection across the fault, not the Cartesian neighbour, takes the
+    // side's mirror-image value, half the cell's own; where the side touches
+    // nothing the file cannot tell, and the cell conducts through its own face.
+    BOOST_CHECK_EQUAL(boundary.fillMissingThermalTransmissibilities(DummyThermalTransmissibility{}, ordinal), 4U);
+    const auto& faces = boundary.faces();
+    BOOST_CHECK_CLOSE(faces[0].thermalTransmissibility, 0.5*(4.0 + 2), 1e-12);
+    BOOST_CHECK_EQUAL(faces[1].thermalTransmissibility, 0.0);
+    BOOST_CHECK_CLOSE(faces[2].thermalTransmissibility, 0.5*(4.0 + 5), 1e-12);
+    BOOST_CHECK_EQUAL(faces[3].thermalTransmissibility, 0.0);
+    BOOST_CHECK_CLOSE(faces[4].thermalTransmissibility, 0.5*(4.0 + 8), 1e-12);
+    BOOST_CHECK_EQUAL(faces[5].thermalTransmissibility, 0.0);
+    BOOST_CHECK_CLOSE(faces[6].thermalTransmissibility, 0.5*(4.0 + 11), 1e-12);
+}
+
+BOOST_AUTO_TEST_CASE(SharesThermalTransmissibilityByFlowTransmissibility)
+{
+    auto data = thrownFaultData();
+    const auto xplus = static_cast<int>(Opm::FaceDir::XPlus);
+    const auto nnc = static_cast<int>(Opm::FaceDir::Unknown);
+    data.boundaryFaces = {
+        // Thrown half a layer: two faces share the side, in proportion.
+        {5, xplus, 9, 1.0},
+        {5, nnc, 3, 3.0},
+        // A sealed fault: nothing to go by, so they share it equally.
+        {8, xplus, 15, 0.0},
+        {8, nnc, 9, 0.0},
+    };
+    auto boundary = Opm::FluxBoundary::fromData(data, identityActive(data.localToGlobal.size()));
+    const auto ordinal = [](const int, const Opm::FaceDir::DirEnum) { return 0; };
+
+    BOOST_CHECK_EQUAL(boundary.fillMissingThermalTransmissibilities(DummyThermalTransmissibility{}, ordinal), 4U);
+    const auto& faces = boundary.faces();
+    BOOST_CHECK_CLOSE(faces[0].thermalTransmissibility, 0.5*9.0*0.25, 1e-12);
+    BOOST_CHECK_CLOSE(faces[1].thermalTransmissibility, 0.5*9.0*0.75, 1e-12);
+    BOOST_CHECK_CLOSE(faces[2].thermalTransmissibility, 0.5*12.0*0.5, 1e-12);
+    BOOST_CHECK_CLOSE(faces[3].thermalTransmissibility, 0.5*12.0*0.5, 1e-12);
+}
+
+BOOST_AUTO_TEST_CASE(KeepsRecordedThermalTransmissibilities)
+{
+    // A file that records any thermal transmissibility recorded them all, its
+    // zeros included; nothing is filled in.
+    auto data = thrownFaultData();
+    data.boundaryFaces[2].thermalTransmissibility = 2.0;
+    auto boundary = Opm::FluxBoundary::fromData(data, identityActive(data.localToGlobal.size()));
+    const auto ordinal = [](const int, const Opm::FaceDir::DirEnum) { return 0; };
+
+    BOOST_CHECK_EQUAL(boundary.fillMissingThermalTransmissibilities(DummyThermalTransmissibility{}, ordinal), 0U);
+    BOOST_CHECK_EQUAL(boundary.faces()[0].thermalTransmissibility, 0.0);
+    BOOST_CHECK_EQUAL(boundary.faces()[2].thermalTransmissibility, 2.0);
+}
+
 BOOST_AUTO_TEST_CASE(SelectInputPathPrefersExactFluxFile)
 {
     const auto dir = std::filesystem::path{"test_fluxboundary_input_select_exact"};
