@@ -800,5 +800,75 @@ if (BUILD_FLOW)
         -f TWOWELL_DUMPFLUX_THERMAL_1D
         -p "bash ${PROJECT_SOURCE_DIR}/tests/check-useflux-thermal-smoke.sh ${PROJECT_BINARY_DIR}/bin/flow_energy ${OPM_SUMMARY_BIN} ${PROJECT_SOURCE_DIR}/tests/data/sector/TWOWELL_USEFLUX_THERMAL_1D.DATA"
     )
+
+    # A thermal sector takes the parent's temperature across its boundary,
+    # from a DUMPFLUX file and from one make_flux builds out of the restarts.
+    set(_flux_thermal_boundary_result_path ${PROJECT_BINARY_DIR}/tests/results/flux/flow_energy+flux_thermal_boundary_smoke)
+    opm_add_test(flux_thermal_boundary_smoke
+      EXE_TARGET
+        flow_energy
+      DEPENDS
+        make_flux
+      DRIVER_ARGS
+        -i ${PROJECT_SOURCE_DIR}/tests/data/sector
+        -r ${_flux_thermal_boundary_result_path}
+        -f THERMAL_DUMPFLUX_PRESSURE_2D
+        -p "bash ${PROJECT_SOURCE_DIR}/tests/check-flux-thermal-boundary.sh ${PROJECT_BINARY_DIR}/bin/flow_energy ${PROJECT_BINARY_DIR}/bin/make_flux ${OPM_SUMMARY_BIN} ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_DUMPFLUX_PRESSURE_2D.DATA ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_USEFLUX_PRESSURE_2D.DATA"
+    )
+
+    # The same with the sequential temperature model (TEMP). The driver runs
+    # the THERMAL parent deck itself, so with flow_energy.
+    set(_flux_temp_boundary_result_path ${PROJECT_BINARY_DIR}/tests/results/flux/flow_blackoil_temp+flux_temp_boundary_smoke)
+    opm_add_test(flux_temp_boundary_smoke
+      EXE_TARGET
+        flow_energy
+      DEPENDS
+        make_flux flow_blackoil_temp
+      DRIVER_ARGS
+        -i ${PROJECT_SOURCE_DIR}/tests/data/sector
+        -r ${_flux_temp_boundary_result_path}
+        -f THERMAL_DUMPFLUX_PRESSURE_2D
+        -p "bash ${PROJECT_SOURCE_DIR}/tests/check-flux-thermal-boundary.sh ${PROJECT_BINARY_DIR}/bin/flow_blackoil_temp ${PROJECT_BINARY_DIR}/bin/make_flux ${OPM_SUMMARY_BIN} ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_DUMPFLUX_PRESSURE_2D.DATA ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_USEFLUX_PRESSURE_2D.DATA TEMP"
+    )
+
+    # A thermal sector meeting its parent across a fault with throw, one of
+    # whose non-neighbour connections is sealed to flow but conducts heat.
+    set(_flux_thermal_fault_result_path ${PROJECT_BINARY_DIR}/tests/results/flux/flow_energy+flux_thermal_fault_smoke)
+    opm_add_test(flux_thermal_fault_smoke
+      EXE_TARGET
+        flow_energy
+      DEPENDS
+        make_flux
+      DRIVER_ARGS
+        -i ${PROJECT_SOURCE_DIR}/tests/data/sector
+        -r ${_flux_thermal_fault_result_path}
+        -f THERMAL_FAULT_DUMPFLUX_2D
+        -p "bash ${PROJECT_SOURCE_DIR}/tests/check-flux-thermal-fault.sh ${PROJECT_BINARY_DIR}/bin/flow_energy ${PROJECT_BINARY_DIR}/bin/make_flux ${OPM_SUMMARY_BIN} ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_FAULT_DUMPFLUX_2D.DATA ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_FAULT_USEFLUX_2D.DATA"
+    )
+
+    # The same with the sequential temperature model (TEMP).
+    set(_flux_temp_fault_result_path ${PROJECT_BINARY_DIR}/tests/results/flux/flow_blackoil_temp+flux_temp_fault_smoke)
+    opm_add_test(flux_temp_fault_smoke
+      EXE_TARGET
+        flow_energy
+      DEPENDS
+        make_flux flow_blackoil_temp
+      DRIVER_ARGS
+        -i ${PROJECT_SOURCE_DIR}/tests/data/sector
+        -r ${_flux_temp_fault_result_path}
+        -f THERMAL_FAULT_DUMPFLUX_2D
+        -p "bash ${PROJECT_SOURCE_DIR}/tests/check-flux-thermal-fault.sh ${PROJECT_BINARY_DIR}/bin/flow_blackoil_temp ${PROJECT_BINARY_DIR}/bin/make_flux ${OPM_SUMMARY_BIN} ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_FAULT_DUMPFLUX_2D.DATA ${PROJECT_SOURCE_DIR}/tests/data/sector/THERMAL_FAULT_USEFLUX_2D.DATA TEMP"
+    )
+
+    # The same sector with the sequential temperature model (TEMP). The script
+    # runs the parent itself, as the decks say THERMAL.
+    set(_useflux_temp_result_path ${PROJECT_BINARY_DIR}/tests/results/flux/flow_blackoil_temp+useflux_temp_smoke)
+    file(MAKE_DIRECTORY ${_useflux_temp_result_path})
+    add_test(NAME useflux_temp_smoke
+      COMMAND bash ${PROJECT_SOURCE_DIR}/tests/check-useflux-thermal-smoke.sh
+              ${PROJECT_BINARY_DIR}/bin/flow_blackoil_temp ${OPM_SUMMARY_BIN}
+              ${PROJECT_SOURCE_DIR}/tests/data/sector/TWOWELL_USEFLUX_THERMAL_1D.DATA
+              ${PROJECT_SOURCE_DIR}/tests/data/sector/TWOWELL_DUMPFLUX_THERMAL_1D.DATA
+      WORKING_DIRECTORY ${_useflux_temp_result_path})
   endif()
 endif()

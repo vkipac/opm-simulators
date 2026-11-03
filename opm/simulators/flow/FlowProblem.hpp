@@ -2925,10 +2925,10 @@ protected:
             const auto filled = this->fluxBoundary_->fillMissingThermalTransmissibilities(transmissibilities_, ordinal);
             const auto filledTotal = this->simulator().vanguard().grid().comm().sum(filled);
             if (filledTotal > 0) {
-                OpmLog::info(fmt::format("USEFLUX: the FLUX file has no thermal transmissibility (FLXTHTR) "
-                                         "for {} boundary face(s); conducting across them through both "
-                                         "half-cells of the boundary cell, the exterior one taken equal "
-                                         "to the interior one.", filledTotal));
+                OpmLog::info(fmt::format("USEFLUX: the FLUX file has no thermal transmissibility (FLXTHTR); "
+                                         "{} boundary face(s) conduct through their boundary cell's own face "
+                                         "on their side, shared by flow transmissibility, with the exterior "
+                                         "half-cell taken equal to the interior one.", filledTotal));
             }
         }
         this->fluxBoundary_->applyThermalTransmissibilityOverrides(transmissibilities_, ordinal);

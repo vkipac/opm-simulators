@@ -1,0 +1,124 @@
+-- Thermal parent for the USEFLUX temperature tests: water-filled 20x10x5 box,
+-- cold water injected at I=3, produced at I=18. Region 1 (I 6-15) is the
+-- sector; the cold front crosses into it through its I- face.
+RUNSPEC
+DIMENS
+ 20 10 5 /
+OIL
+WATER
+GAS
+DISGAS
+METRIC
+THERMAL
+START
+ 1 'JAN' 2020 /
+EQLDIMS
+ 1 1* 25 /
+TABDIMS
+ 1 1 20 20 1 20 /
+WELLDIMS
+ 2 5 1 2 /
+UNIFIN
+UNIFOUT
+GRID
+INIT
+DXV
+ 20*20.0 /
+DYV
+ 10*20.0 /
+DZ
+ 1000*4.0 /
+TOPS
+ 200*2000 /
+PORO
+ 1000*0.25 /
+PERMX
+ 1000*200 /
+PERMY
+ 1000*200 /
+PERMZ
+ 1000*20 /
+THCROCK
+ 1000*124.6 /
+THCWATER
+ 1000*49.84 /
+THCOIL
+ 1000*18.69 /
+THCGAS
+ 1000*12.46 /
+EQUALS
+ 'FLUXNUM' 0 /
+ 'FLUXNUM' 1 6 15 1 10 1 5 /
+/
+DUMPFLUX
+FLUXTYPE
+ 'PRESSURE' /
+PROPS
+SPECROCK
+ 0   2146.1
+ 100 2146.1 /
+SPECHEAT
+ 0   2.219 4.1868 2.1327
+ 100 2.219 4.1868 2.1327 /
+DENSITY
+ 924.1 1026 1.034 /
+PVTW
+ 79 1.02643 3.7876e-05 0.39831 7.4714e-05 /
+PVTO
+ 3.9 10  1.102 2.86
+     605 1.062 6.83 /
+ 100.2 175 1.381 0.715
+       605 1.313 1.20 /
+/
+PVDG
+ 10  0.266 0.0108
+ 505 0.0037 0.1746 /
+ROCK
+ 277 4.22e-05 /
+SWOF
+ 0.05 0   1 0
+ 1.0  1.0 0 0 /
+SGOF
+ 0    0   1 0
+ 0.95 1.0 0 0 /
+SOLUTION
+EQUIL
+ 2000 200 1000 0 500 0 1 0 0 /
+PBVD
+ 2000 75
+ 2150 75 /
+RTEMPVD
+ 1900 90
+ 2200 90 /
+RPTRST
+ 'BASIC=2' /
+SUMMARY
+FPR
+WBHP
+/
+BTEMP
+ 6 5 3 /
+ 7 5 3 /
+ 10 5 3 /
+/
+SCHEDULE
+WELSPECS
+ 'INJ'  'G' 3  5 1* 'WATER' /
+ 'PROD' 'G' 18 5 1* 'WATER' /
+/
+COMPDAT
+ 'INJ'  3  5 1 5 'OPEN' 2* 0.2 /
+ 'PROD' 18 5 1 5 'OPEN' 2* 0.2 /
+/
+WCONINJE
+ 'INJ' 'WATER' 'OPEN' 'RATE' 1000 1* 400 /
+/
+WCONPROD
+ 'PROD' 'OPEN' 'BHP' 5* 190 /
+/
+WTEMP
+ 'INJ' 20 /
+/
+TSTEP
+ 6*30 /
+END
