@@ -143,7 +143,7 @@ are in SI units; times are in seconds from the start of the run.
 | `FLXPVTN` | INTE | faces | PVT region of the exterior cell. |
 | `FLXEXDP` | DOUB | faces | Depth of the centre of the exterior cell. |
 | `FLXEQLN` | INTE | faces | Equilibration region of the exterior cell, zero-based. |
-| `FLXTHTR` | DOUB | faces | Thermal transmissibility across the face, both half-cells in series. Thermal runs only. |
+| `FLXTHTR` | DOUB | faces | Thermal transmissibility across the face in the parent, both half-cells in series. Written by thermal DUMPFLUX runs, and by make_flux, from the parent's grid, unless `--no-parent-grid`. Optional. |
 | `FLXTHPR` | DOUB | n² | Threshold pressures; entry `r1*n + r2` is for flow from region r1 to r2. Optional. |
 | `FLXMINT` | DOUB | 1 | Minimum interval between boundary records the producer enforced. |
 | `FLXPSTRT` … `FLXGEFAC` | | | Parent wells, see below. Optional. |
@@ -172,6 +172,15 @@ summary keys, and three fields derived on read.
 | `FLXGPAR` | steps × groups | Parent group, one-based into FLXGRUPS, 0 for FIELD. |
 | `FLXGEFAC` | steps × groups | Group efficiency factor. |
 
+The parent's ACTIONX triggers, written by make_flux only:
+
+| Array | Size | Contents |
+|:--|:--|:--|
+| `FLXACTN` | triggers | Name of the action, in the order the parent triggered them. |
+| `FLXACTT` | triggers | Time of the trigger, in seconds since the start. |
+| `FLXACTC` | triggers | Number of wells the action matched. |
+| `FLXACTW` | matched wells | The wells each trigger matched, one after the other. |
+
 ### Record blocks
 
 Each block holds one or more boundary records and starts with `FLXSEQ`,
@@ -187,7 +196,7 @@ face-major: all phases, or all values, of the first face come first.
 | `FLXPRES` | faces | Exterior pressure. Pressure mode. |
 | `FLXSATW`, `FLXSATG` | faces | Exterior water and gas saturation. Pressure mode. |
 | `FLXRS`, `FLXRV` | faces | Exterior Rs and Rv. Pressure mode, optional. |
-| `FLXTEMP` | faces | Exterior temperature. Thermal runs, either mode. |
+| `FLXTEMP` | faces | Exterior temperature. Thermal DUMPFLUX runs, either mode, and make_flux when the restarts hold TEMP. |
 | `FLXKR`, `FLXPC` | faces × phases | Exterior relative permeability and capillary pressure, phases in the order oil, water, gas. Pressure mode, optional. |
 | `FLXRCON` | 16 | Pore-volume weighted sums outside the region. |
 
@@ -247,11 +256,13 @@ cannot be matched are reported, since whatever crossed them would be lost.
 ### Choosing the record
 
 Before every time step, `refreshFluxBoundaryRecord_()` selects the record
-covering the start of the step. In pressure mode, the boundary state is
-interpolated linearly between that record and the previous one, evaluated at
-the end of the step, since the step is implicit. Where a step ends on a
-record's time, the recorded state is used as it is. Rates are averages over
-their interval and are not interpolated.
+covering the start of the step, whose rates the step uses. The boundary
+state is the one at the end of the step, since the step is implicit: it is
+interpolated linearly between the record covering the end of the step and
+the previous one. A step longer than the parent's sampling spans several
+records, and the end of the step is then covered by a later record than its
+start. Where a step ends on a record's time, the recorded state is used as
+it is. Rates are averages over their interval and are not interpolated.
 
 Past the last record the boundary is held at that record, and the parent's
 summary vectors at their last sample. `checkFluxBoundaryCoverage_()`, called
@@ -289,7 +300,18 @@ with these ingredients:
 * **Transmissibility.** The parent's transmissibility between the two
   cells, `FLUXTRAN`, and in a thermal run its thermal transmissibility,
   `FLXTHTR`, since the temperature imposed is the exterior cell's at its
-  centre.
+  centre. Heat is conducted through `FLXTHTR` whether or not anything flows
+  across the face: the parent's thermal transmissibility is geometric, and a
+  fault sealed to flow conducts heat all the same. A file without
+  `FLXTHTR`, from a DUMPFLUX parent without energy or from make_flux with
+  `--no-parent-grid`, gets one from the boundary cell: each side of the cell
+  conducts through its own half-cell in series with a mirror image of it,
+  which is exact for equal cells on both sides, and the faces the file
+  records on that side, non-neighbour connections included, share this in
+  proportion to their flow transmissibilities. Across a fault with throw it
+  thus goes to the cells the side actually touches. A side with no flow
+  transmissibility at all, across a sealing fault say, shares it equally
+  (`FluxBoundary::fillMissingThermalTransmissibilities()`).
 * **Exterior state.** `fluxExteriorFluidState_()` builds the fluid state on
   the far side from the record: pressure, saturations, Rs, Rv and
   temperature, the phase pressures from the recorded capillary pressures, and
@@ -399,6 +421,19 @@ would need the problem to supply boundary connections that are not grid
 faces, with their own places in the boundary flux output and in the GPU
 assembly. It would only change where their flow is reported.
 
+### The sequential temperature model
+
+With TEMP instead of THERMAL, the temperature is solved after the flow
+equations, from the fluxes they found. Its boundary terms
+(`TemperatureModel::assembleBoundaryTerms_()`) carry, across every face with
+a boundary condition, the enthalpy of the flow equations' phase fluxes,
+upwinded as there, and conduct heat to the exterior temperature. USEFLUX
+faces that are NNCs enter the flow equations as sources, and their energy
+terms come from the same per-face computation
+(`FlowProblemBlackoil::fluxNncEnergyTerms()`). Without these terms, the fluid
+crossing the boundary would take no enthalpy along, and the temperature of
+the cells at the boundary would drift to keep their energy.
+
 ## Parent coupling in the reduced run
 
 ### Parent summary
@@ -479,10 +514,41 @@ parent reported (`FIPRegionStatistics::raiseMaximumRegionID()`). A UDQ used
 as a group target keeps its start-of-step value, as in the parent, and is
 the same on every rank.
 
+### ACTIONX
+
+An ACTIONX condition that reads quantities the sector does not compute
+itself is evaluated on the parent's values at the parent's sampling. A
+condition the parent met only between two of its samples, or only just, may
+then come out otherwise, and the action happen at another time or not at
+all. make_flux therefore records the parent's triggers from its PRT file,
+with the wells each matched.
+
+A reduced run sorts the schedule's actions on the I/O rank
+(`ActionHandler::setupFluxActionReplay()`). An action is replayed if one of
+its conditions reads a field or region quantity, a quantity of a well or a
+cell outside the sector or of a group with such a well, or a UDQ that
+depends on one of these. A replayed action is triggered at the end of the
+time step that reaches the parent's trigger time, with the wells the parent
+matched, and its condition is not evaluated. The other actions are evaluated
+as usual. The print file lists which actions are replayed, and why, and
+reports every replayed trigger with the parent's time.
+`--flux-replay-actions=false` evaluates every condition in the run. A FLUX
+file written by DUMPFLUX records no triggers, and every condition is then
+evaluated, with a warning.
+
+### FPR in UDQs and ACTIONX
+
+With `--flux-fpr-as-fprflux=true`, UDQ definitions and ACTIONX conditions
+that read FPR are rewritten to read FPRFLUX before the schedule is built, and
+the print file lists them. FPR is the parent's value at the parent's samples,
+while FPRFLUX follows the field pressure at every time step of the run (see
+below). The FPR summary vector itself is not affected.
+
 ### Field pressure and rate conversion
 
-The external pore-volume weighted sums of the record covering the step are
-added to the reduced run's own sums in two places: in the rate converter that
+The external pore-volume weighted sums, interpolated to the end of the step
+like the boundary state, are added to the reduced run's own sums in two
+places: in the rate converter that
 turns reservoir voidage rates into surface rates for wells on RESV control,
 and in the FPRFLUX summary vector. Both therefore average over the whole
 parent model, while still reflecting changes inside the sector.
@@ -521,6 +587,16 @@ make_flux builds the same file from the parent's output:
 * **Flux mode.** Reads the FLOWS arrays of the restart (component surface
   volumes per face, including NNCs) and multiplies them by the reference
   density. It is not available with `--fluxnum`.
+* **Faces and thermal transmissibilities.** The parent's grid is rebuilt
+  from its deck, as the simulator builds it, for the thermal
+  transmissibilities (`FLXTHTR`) and for the non-neighbour connections
+  sealed to flow, which conduct heat but which the EGRID does not list.
+  The faces are then those of a DUMPFLUX file, and `FLXTHTR` is the one a
+  thermal DUMPFLUX run would write, whether or not the parent was thermal.
+  The flow transmissibilities come from the INIT file, in single
+  precision, and for connections it does not list from the rebuilt grid.
+  `--no-parent-grid` skips the grid, which for a large model saves some
+  time and memory, and leaves both out.
 * **Threshold pressures** from the THRESHPR restart array. If the parent has
   THPRES but wrote no THRESHPR, which is the case for restarts written with
   `NORST=1`, make_flux warns, and the reduced run computes its own.
@@ -528,6 +604,9 @@ make_flux builds the same file from the parent's output:
   file. `--summary-min-interval` thins the summary, averaging rates over
   what each sample covers, and `--smry-define` supplies a vector the parent
   did not write.
+* **ACTIONX triggers** from the parent's PRT file, by default the one next to
+  the parent (`--parent-prt`, or `--no-parent-actions` to leave them out),
+  for the reduced run to replay.
 
 ## Run-time parameters {#run-time-parameters}
 
@@ -548,6 +627,15 @@ make_flux builds the same file from the parent's output:
 
 Report step boundaries are always written, whatever the interval.
 
+`--flux-replay-actions` (default true)
+:   In a reduced run, trigger the ACTIONX whose conditions read quantities
+    the sector does not compute itself when the parent triggered them, as
+    recorded by make_flux, instead of evaluating their conditions.
+
+`--flux-fpr-as-fprflux` (default false)
+:   In a reduced run, read FPR as FPRFLUX in UDQ definitions and ACTIONX
+    conditions.
+
 ## Tests
 
 The tests are in `fluxTests.cmake`, with the decks in `tests/flux` and
@@ -556,5 +644,6 @@ the dumper, the boundary reader and the parent summary. The integration
 tests run a parent and a reduced run and compare them, for both boundary
 types, in serial and in parallel, with NNC and fault boundaries, threshold
 pressures, interpolation in time, wells outside the sector under group
-control, UDQs over regions outside the sector, and make_flux against
-DUMPFLUX.
+control, UDQs over regions outside the sector, thermal sectors with THERMAL
+and with TEMP, FPR read as FPRFLUX, ACTIONX replayed from the parent's
+triggers, and make_flux against DUMPFLUX.
