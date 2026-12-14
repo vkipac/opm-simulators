@@ -43,6 +43,12 @@ std::map<std::string, std::vector<double>>& retained()
     return values;
 }
 
+std::vector<int>& actnumBefore()
+{
+    static std::vector<int> values;
+    return values;
+}
+
 } // anonymous namespace
 
 void retainBeforeUseFlux(const std::vector<std::string>& keywords)
@@ -54,6 +60,11 @@ const std::vector<double>* retainedBeforeUseFlux(const std::string& keyword)
 {
     const auto it = retained().find(keyword);
     return (it == retained().end()) ? nullptr : &it->second;
+}
+
+const std::vector<int>* actnumBeforeUseFlux()
+{
+    return actnumBefore().empty() ? nullptr : &actnumBefore();
 }
 
 bool applyUseFluxActnum(EclipseState& eclipseState)
@@ -84,6 +95,7 @@ bool applyUseFluxActnum(EclipseState& eclipseState)
     }
 
     const auto& currentActnum = eclipseState.globalFieldProps().actnumRaw();
+    actnumBefore() = currentActnum;
     for (std::size_t index = 0; index < actnum.size(); ++index) {
         actnum[index] = actnum[index] && currentActnum[index];
     }

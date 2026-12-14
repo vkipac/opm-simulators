@@ -36,6 +36,10 @@ void retainBeforeUseFlux(const std::vector<std::string>& keywords);
 /// A kept keyword by Cartesian index, or nullptr when it was not kept.
 const std::vector<double>* retainedBeforeUseFlux(const std::string& keyword);
 
+/// The deck's ACTNUM by Cartesian index before USEFLUX narrowed it, or nullptr
+/// when USEFLUX did not apply.
+const std::vector<int>* actnumBeforeUseFlux();
+
 } // namespace Opm
 
 #endif // OPM_FLUX_ACTIVATION_HPP
