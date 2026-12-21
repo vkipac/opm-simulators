@@ -157,3 +157,37 @@ BOOST_AUTO_TEST_CASE(RejectsFluxregSelectingUnknownFluxnumRegion)
 
     BOOST_CHECK_THROW(Opm::applyUseFluxActnum(eclipseState), std::invalid_argument);
 }
+
+BOOST_AUTO_TEST_CASE(KeepsDeckValuesOfTheCellsTheSectorDrops)
+{
+    auto deck = makeDeck("ACTNUM\n 1 1 0 /\nPORO\n 0.1 0.2 0.3 /\n"
+                         "FLUXNUM\n 1 2 1 /\nFLUXREG\n 1 /\nUSEFLUX\n PARENT /\n");
+    Opm::EclipseState eclipseState(deck);
+
+    Opm::retainBeforeUseFlux({"PORO", "NTG"});
+    BOOST_CHECK(Opm::applyUseFluxActnum(eclipseState));
+
+    const auto actnum = eclipseState.fieldProps().actnum();
+    BOOST_REQUIRE_EQUAL(actnum.size(), 3U);
+    BOOST_CHECK_EQUAL(actnum[0], 1);
+    BOOST_CHECK_EQUAL(actnum[1], 0);
+    BOOST_CHECK_EQUAL(actnum[2], 0);
+
+    // The cell outside the sector keeps its deck value.
+    const auto* poro = Opm::retainedBeforeUseFlux("PORO");
+    BOOST_REQUIRE(poro != nullptr);
+    BOOST_REQUIRE_EQUAL(poro->size(), 3U);
+    BOOST_CHECK_CLOSE((*poro)[0], 0.1, 1.0e-10);
+    BOOST_CHECK_CLOSE((*poro)[1], 0.2, 1.0e-10);
+
+    // A keyword the deck does not set is not kept.
+    BOOST_CHECK(Opm::retainedBeforeUseFlux("NTG") == nullptr);
+
+    // The deck's own ACTNUM, before the sector narrowed it.
+    const auto* before = Opm::actnumBeforeUseFlux();
+    BOOST_REQUIRE(before != nullptr);
+    BOOST_REQUIRE_EQUAL(before->size(), 3U);
+    BOOST_CHECK_EQUAL((*before)[0], 1);
+    BOOST_CHECK_EQUAL((*before)[1], 1);
+    BOOST_CHECK_EQUAL((*before)[2], 0);
+}
